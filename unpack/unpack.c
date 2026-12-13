@@ -20,12 +20,52 @@
  */
 
 #include <assert.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <sys/time.h>
 #include <fcntl.h>
 #include <dirent.h>
 #include "unpack.h"
 #include <compress.h>
+
+/* Compatibility shim: dlink (directory-link) record support was removed
+ * from the VDFS4 lib/include between tools 1.15 and 1.32 (catalog record
+ * type 0x04 no longer exists there), but this unpack.c still references
+ * it. Layout-2007 volumes produced by current mkfs contain no dlink
+ * records, so these definitions only satisfy the compiler; the dlink
+ * code paths are unreachable with the current lib. */
+#ifndef VDFS4_CATALOG_DLINK_RECORD
+#define VDFS4_CATALOG_DLINK_RECORD	0x04
+#endif
+#ifndef SIGNED_DLINK
+#define SIGNED_DLINK			14
+#endif
+struct vdfs4_dlink_info {
+	__u64 dlink_inode_comp;
+	__u64 dlink_inode;
+	__u64 dlink_inode_auth;
+	__u64 dlink_inode_ro_auth;
+	__u64 dlink_signed;
+	int dlink_file_comp_fd;
+	int dlink_file_fd;
+	int dlink_file_auth;
+	int dlink_file_ro_auth;
+	int dlink_file_signed;
+	char *dl_name_comp;
+	char *dl_name_auth;
+	char *dl_name_ro_auth;
+	char *dl_name;
+	char *dl_name_signed;
+	int compression_type;
+	int dlink_count;
+};
+struct vdfs4_catalog_dlink_record {
+	struct vdfs4_catalog_folder_record common;
+	__le64 data_inode;
+	__le64 data_offset;
+	__le64 data_length;
+};
+static struct vdfs4_dlink_info unpack_dl_inf;
 
 static int create_symlink(struct vdfs4_sb_info *sbi, char *name,
 		struct vdfs4_catalog_file_record *file_rec);
@@ -256,22 +296,11 @@ int init_sb_info(struct vdfs4_sb_info *sbi)
 
 	if (memcmp(sb->layout_version, VDFS4_LAYOUT_VERSION,
 			strlen(VDFS4_LAYOUT_VERSION))) {
-		if (atoi((const char *)sb->layout_version) > 0)
-			VDFS4_ERR("Invalid mkfs layout version: %.4s\n"
-			"git branch - %s\ngit hash - %s\n"
-			"unpack uses %.4s version\n",
-			sb->layout_version,
-			sb->mkfs_git_branch, sb->mkfs_git_hash,
-			VDFS4_LAYOUT_VERSION);
-		else
-			VDFS4_ERR("Old mkfs layout\n"
-				"git branch - %s\ngit hash - %s\n"
-				"unpack uses %.4s version\n",
-				((struct old_vdfs4_super_block *)
-						sb)->mkfs_git_branch,
-				((struct old_vdfs4_super_block *)
-						sb)->mkfs_git_hash,
-				VDFS4_LAYOUT_VERSION);
+		VDFS4_ERR("Invalid mkfs layout version: %.4s\n"
+		"mkfs version - %s\n"
+		"unpack uses %.4s version\n",
+		sb->layout_version, sb->mkfs_version,
+		VDFS4_LAYOUT_VERSION);
 		free(first_block);
 		return -EINVAL;
 	}
@@ -505,6 +534,11 @@ static int _mkdir(const char *dir, mode_t file_mode)
 	char *tmp = malloc(strlen(dir) + 1);
 	char *p = NULL;
 	size_t len;
+	/* Volume directory modes are typically read-only (rootfs is
+	 * mounted ro ondevice). As root that is fine, but an
+	 * unprivileged user cannot create children inside a 0555
+	 * directory. Always ensure owner rwx on created dirs. */
+	file_mode |= 0700;
 	len = strlen(dir);
 	snprintf(tmp, len, "%s", dir);
 
@@ -717,7 +751,7 @@ int create_decompress_file(struct vdfs4_sb_info *sbi, char *name,
 
 	ret = decode_file(gathered_name, dst_fd,
 			file_rec->common.flags & (1 << VDFS4_COMPRESSED_FILE),
-			&flags);
+			&flags, NULL);
 	file_rec->common.flags |= flags;
 
 	close(dst_fd);
@@ -904,8 +938,11 @@ int create_spec_file(char *name, struct vdfs4_cattree_record *cat_rec)
 	int major = dev_kernel >> 20;
 	dev_t dev = makedev(major, minor);
 	if (geteuid() != 0) {
-		log_warning("You must be root to create special file %s", name);
-		return -EPERM;
+		/* Device nodes cannot be created unprivileged; skip
+		 * instead of aborting the whole unpack. The TV
+		 * recreates /dev via devtmpfs at boot anyway. */
+		log_warning("You must be root to create special file %s (skipping)", name);
+		return 0;
 	}
 	/*TODO: set major/minor numbers to dev */
 	log_info("Create spec file: %s", name);
@@ -1072,7 +1109,7 @@ static int process_dlink_unpack(struct vdfs4_sb_info *sbi,
 	int actual_fd, out_fd;
 	u64 par_inode = dlink_value->data_inode;
 	off_t dl_offset = le64_to_cpu(dlink_value->data_offset);
-	struct vdfs4_dlink_info *dl_inf = &sbi->dl_inf;
+	struct vdfs4_dlink_info *dl_inf = &unpack_dl_inf;
 	ssize_t sz, dl_size = le64_to_cpu(dlink_value->data_length);
 	char *data;
 
@@ -1247,11 +1284,11 @@ int unpack_files(struct vdfs4_sb_info *sbi)
 	cat_rec = vdfs4_cattree_get_first_child(&sbi->cattree.vdfs4_btree,
 			VDFS4_ROOT_INO);
 
-	sbi->dl_inf.dl_name = NULL;
-	sbi->dl_inf.dl_name_comp = NULL;
+	unpack_dl_inf.dl_name = NULL;
+	unpack_dl_inf.dl_name_comp = NULL;
 
-	sbi->dl_inf.dlink_file_comp_fd = -1;
-	sbi->dl_inf.dlink_file_fd = -1;
+	unpack_dl_inf.dlink_file_comp_fd = -1;
+	unpack_dl_inf.dlink_file_fd = -1;
 
 	if (IS_ERR(cat_rec)) {
 		log_error("Empty volume, nothing to unpack");
@@ -1296,6 +1333,7 @@ int unpack_files(struct vdfs4_sb_info *sbi)
 	mkdir(dir_list->name, S_IRWXU | S_IRWXG | S_IROTH | S_IXOTH);
 
 	ret = make_folder_list(dir_list, cat_rec);
+	cat_rec = NULL;
 	if (ret)
 		goto exit;
 
@@ -1303,6 +1341,7 @@ int unpack_files(struct vdfs4_sb_info *sbi)
 			VDFS4_ROOT_INO);
 
 	ret = create_all_folders(dir_list, cat_rec, &sbi->xattrtree.vdfs4_btree);
+	cat_rec = NULL;
 	if (ret)
 		goto exit;
 
@@ -1440,28 +1479,29 @@ next:
 	if (ret)
 		goto exit;
 exit:
-	if (sbi->dl_inf.dl_name_ro_auth) {
-		close(sbi->dl_inf.dlink_file_ro_auth);
-		unlink(sbi->dl_inf.dl_name_ro_auth);
-		free(sbi->dl_inf.dl_name_ro_auth);
+	if (unpack_dl_inf.dl_name_ro_auth) {
+		close(unpack_dl_inf.dlink_file_ro_auth);
+		unlink(unpack_dl_inf.dl_name_ro_auth);
+		free(unpack_dl_inf.dl_name_ro_auth);
 	}
-	if (sbi->dl_inf.dl_name_auth) {
-		close(sbi->dl_inf.dlink_file_auth);
-		unlink(sbi->dl_inf.dl_name_auth);
-		free(sbi->dl_inf.dl_name_auth);
+	if (unpack_dl_inf.dl_name_auth) {
+		close(unpack_dl_inf.dlink_file_auth);
+		unlink(unpack_dl_inf.dl_name_auth);
+		free(unpack_dl_inf.dl_name_auth);
 	}
-	if (sbi->dl_inf.dl_name) {
-		close(sbi->dl_inf.dlink_file_fd);
-		unlink(sbi->dl_inf.dl_name);
-		free(sbi->dl_inf.dl_name);
+	if (unpack_dl_inf.dl_name) {
+		close(unpack_dl_inf.dlink_file_fd);
+		unlink(unpack_dl_inf.dl_name);
+		free(unpack_dl_inf.dl_name);
 	}
-	if (sbi->dl_inf.dl_name_comp) {
-		close(sbi->dl_inf.dlink_file_comp_fd);
-		unlink(sbi->dl_inf.dl_name_comp);
-		free(sbi->dl_inf.dl_name_comp);
+	if (unpack_dl_inf.dl_name_comp) {
+		close(unpack_dl_inf.dlink_file_comp_fd);
+		unlink(unpack_dl_inf.dl_name_comp);
+		free(unpack_dl_inf.dl_name_comp);
 	}
 	list_free(dir_list);
-	vdfs4_release_record((struct vdfs4_btree_gen_record *) cat_rec);
+	if (cat_rec)
+		vdfs4_release_record((struct vdfs4_btree_gen_record *) cat_rec);
 	free(name);
 	free(ptree_val_info.val);
 	return ret;

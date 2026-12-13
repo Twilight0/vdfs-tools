@@ -846,9 +846,11 @@ void init_threads(struct vdfs4_sb_info *sbi)
 		thread_file[tnum].is_free = 1;
 		thread_file[tnum].ptr = malloc(sizeof(struct install_task));
 		if (sbi->rsa_key) {
-			thread_file[tnum].rsa_copy  = malloc(sizeof(RSA));
-			memcpy(thread_file[tnum].rsa_copy, sbi->rsa_key,
-					sizeof(RSA));
+			/* RSA is opaque since OpenSSL 1.1: share the key
+			 * with an increased refcount instead of memcpy()
+			 * of the struct. Released with RSA_free() below. */
+			thread_file[tnum].rsa_copy = sbi->rsa_key;
+			RSA_up_ref(thread_file[tnum].rsa_copy);
 			thread[tnum].hash_alg = sbi->hash_alg;
 			thread[tnum].hash_len = sbi->hash_len;
 		}
@@ -905,7 +907,7 @@ void destroy_threads(void)
 			pthread_mutex_unlock(&thread_file[i].compr_file_mutex);
 			pthread_join(thread_file[i].thread_id, NULL);
 			free(thread_file[i].ptr);
-			free(thread_file[i].rsa_copy);
+			RSA_free(thread_file[i].rsa_copy);
 			free(thread_file[i].compr_temp);
 			free(thread_file[i].uncompr_temp);
 			pthread_cond_destroy(&thread_file[i].compr_file_cond);

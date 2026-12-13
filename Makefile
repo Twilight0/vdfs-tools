@@ -28,8 +28,8 @@ LIBS = -lrt -lpthread
 LIBZ = -lz
 
 OPENSSL_BASE=./openssl
-OPENSSL_DIR=$(OPENSSL_BASE)/openssl-1.0.1g
-OPENSSL_LIB=-L$(OPENSSL_DIR) -lcrypto -ldl
+OPENSSL_DIR=/usr
+OPENSSL_LIB=-lcrypto
 OPENSSL_PACK=$(OPENSSL_BASE)/openssl-1.0.1g.tar.gz
 
 CFLAGS += -Wall -Wextra -I./include -I./key
@@ -98,12 +98,12 @@ ZLIB_BASE = ./zlib
 
 ZLIB_ARCH = $(wildcard $(ZLIB_BASE)/zlib*.tar.gz)
 ZLIB_DIR = $(ZLIB_ARCH:.tar.gz=)
-ZLIB_FILE = $(ZLIB_DIR)/libz.a
+ZLIB_FILE = -lz
 CFLAGS += -I$(ZLIB_DIR)
 LZOLIB_BASE = ./lzolib
 LZOLIB_ARCH = $(wildcard $(LZOLIB_BASE)/lzo*.tar.gz)
 LZOLIB_DIR = $(LZOLIB_ARCH:.tar.gz=)
-LZOLIB_FILE = $(LZOLIB_DIR)/src/.libs/liblzo2.a
+LZOLIB_FILE = -llzo2
 CFLAGS += -I$(LZOLIB_DIR)/include
 CFLAGS += -I$(HOME)/local/include
 
@@ -136,27 +136,27 @@ zlib: $(ZLIB_ARCH)
 lzo: $(LZO_ARCH)
 	@if [ ! -d $(LZOLIB_DIR) ]; then tar -xf $(LZOLIB_ARCH) -C $(LZOLIB_BASE); cd $(LZOLIB_DIR); env CFLAGS="$(SECURE_CFLAGS)" ./configure --host=$(HOST) --target=$(HOST) -q; make src/liblzo2.la; fi
 
-mkfs: lzo zlib openssl $(OBJ_LIB) $(OBJ_MKFS) $(OBJ_KEY)
+mkfs:  $(OBJ_LIB) $(OBJ_MKFS) $(OBJ_KEY)
 	@$(CC) -g -rdynamic -std=gnu99 -o $(MKFS) $(OBJ_LIB) $(OBJ_MKFS) $(OBJ_KEY) $(LIBS) $(ZLIB_FILE) $(LZOLIB_FILE) $(OPENSSL_LIB) $(SECURE_CFLAGS) $(CFLAGS)
 	@echo "  CCLD      " $@;
 
-unpack: zlib lzo openssl $(OBJ_LIB) $(OBJ_UNPACK)
+unpack: $(OBJ_LIB) $(OBJ_UNPACK)
 	@$(CC) -o $(UNPACK) $(OBJ_LIB) $(OBJ_UNPACK) $(LIBS) $(ZLIB_FILE) $(LZOLIB_FILE) $(OPENSSL_LIB) $(CFLAGS)
 	@echo "  CCLD      " $@;
 
-test: lzo zlib openssl $(OBJ_LIB) $(OBJ_TEST)
+test:  $(OBJ_LIB) $(OBJ_TEST)
 	@$(CC) -o $(TEST) $(OBJ_LIB) $(OBJ_TEST) $(ZLIB_FILE) $(LZOLIB_FILE) $(OPENSSL_LIB) $(CFLAGS)
 	@echo "  CCLD      " $@;
 
-btrtst: lzo zlib openssl $(OBJ_LIB) $(OBJ_BTREE_TEST)
+btrtst:  $(OBJ_LIB) $(OBJ_BTREE_TEST)
 	@$(CC) -o $(BTREE_TEST) $(OBJ_LIB) $(OBJ_BTREE_TEST) $(ZLIB_FILE) $(LZOLIB_FILE) $(OPENSSL_LIB) $(CFLAGS)
 	@echo "  CCLD      " $@;
 
-tune: lzo zlib openssl $(OBJ_LIB) $(OBJ_TUNE)
+tune:  $(OBJ_LIB) $(OBJ_TUNE)
 	@$(CC) -std=gnu99 -o $(TUNE) $(OBJ_LIB) $(OBJ_TUNE) $(LIBS) $(ZLIB_FILE) $(LZOLIB_FILE) $(OPENSSL_LIB) $(CFLAGS)
 	@echo "  CCLD      " $@;
 
-fsck: zlib lzo openssl $(OBJ_LIB) $(OBJ_FSCK)
+fsck:  $(OBJ_LIB) $(OBJ_FSCK)
 	@$(CC) -std=gnu99 -o $(FSCK) $(OBJ_LIB) $(OBJ_FSCK) $(LIBS) $(ZLIB_FILE) $(LZOLIB_FILE) -lm $(OPENSSL_LIB) $(CFLAGS)
 	@echo "  CCLD      " $@;
 
@@ -164,7 +164,7 @@ page-types: $(OBJ_PAGE_TYPES)
 	@$(CC) -std=gnu99 -o $(PAGE_TYPES) $(OBJ_PAGE_TYPES) $(CFLAGS)
 	@echo "  CCLD      " $@;
 
-info: openssl $(OBJ_INFO)
+info: $(OBJ_INFO)
 	@$(CC) -std=gnu99 -o $(INFO) $(OBJ_INFO) $(CFLAGS)
 	@echo "  CCLD      " $@;
 %.o : %.c
@@ -209,7 +209,7 @@ unit_tests:
 	$(eval export LFLAGS = -lgcov -coverage $(LFLAGS))
 	make unit_tests_internal
 
-unit_tests_internal: lzo zlib openssl $(OBJ_LIB) $(OBJ_MKFS) $(OBJ_TUNE) $(OBJ_UNPACK)
+unit_tests_internal:  $(OBJ_LIB) $(OBJ_MKFS) $(OBJ_TUNE) $(OBJ_UNPACK)
 	$(eval export CURRENT_DIRECTORY = $(shell pwd))
 	$(eval export CFLAGS = -I$(CURRENT_DIRECTORY)/include $(CFLAGS))
 	$(eval export CC HOME LIBS OPENSSL_LIB CPPFLAGS TARGET_ARCH)

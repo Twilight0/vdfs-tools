@@ -237,8 +237,12 @@ void vdfs4_put_bnode(struct vdfs4_bnode *bnode)
 		vdfs4_put_bnode_debug(bnode, __FILE__, __LINE__);
 	else if ((vdfs_tools_mode & VDFS4_TOOLS_GET_BNODE_TYPE_MASK)
 			== VDFS4_TOOLS_GET_BNODE_FROM_VOLUME_PUT) {
-		free(bnode->data);
-		free(bnode);
+		/* Bnodes obtained from the volume are cached in
+		 * btree->bnode_list (see vdfs4_get_bnode_from_volume())
+		 * and owned by that list; they are freed centrally by
+		 * vdfs4_release_bnode_list() at teardown. Freeing them
+		 * here leaves dangling cache entries that later return
+		 * use-after-free bnodes. Nothing to do. */
 	}
 }
 

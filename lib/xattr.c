@@ -889,12 +889,24 @@ int unpack_xattr(struct vdfs4_btree *xattr_tree, char *path, u64 object_id)
 		memcpy(name, record->key->name, record->key->name_len);
 		if (setxattr(path, name, (void *)(record->val + 1),
 			     (size_t)(*(unsigned char *)record->val), 0)) {
-			log_error("cannot set xattr %s for file %s"
-				  " (err:%d)\n",
-				  record->key->name, path,
-				  errno);
-			ret = -errno;
-			goto exit;
+			if (errno == EPERM || errno == EOPNOTSUPP) {
+				/* Host kernel has no SMACK (or no
+				 * privilege to label): volume xattrs
+				 * cannot be applied here. Skip this
+				 * attribute instead of aborting the
+				 * whole unpack -- Samsung's tools
+				 * assume a SMACK-enabled Tizen host. */
+				log_warning("cannot set xattr %s for file %s"
+					  " (err:%d), skipping\n",
+					  record->key->name, path, errno);
+			} else {
+				log_error("cannot set xattr %s for file %s"
+					  " (err:%d)\n",
+					  record->key->name, path,
+					  errno);
+				ret = -errno;
+				goto exit;
+			}
 		}
 		ret = xattrtree_get_next_record(record);
 		if (ret) {
