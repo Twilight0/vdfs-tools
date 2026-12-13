@@ -4,7 +4,7 @@
 # not published to AUR).
 
 pkgname=vdfs-tools
-pkgver=1.43.191204.r8.f6163c9
+pkgver=1.43.191204.r11.0fbfedc
 pkgrel=1
 pkgdesc="Tools for Samsung VDFS4 filesystem (unpack/mkfs/tune), modern toolchain port"
 arch=('x86_64')
