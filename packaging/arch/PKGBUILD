@@ -1,0 +1,30 @@
+# Maintainer: Twilight0 <twilight0@vivaldi.net>
+# Arch package for this fork (Twilight0/vdfs-tools).
+# Build with makepkg and install with pacman -U (local package,
+# not published to AUR).
+
+pkgname=vdfs-tools
+pkgver=1.43.191204.r8.f6163c9
+pkgrel=1
+pkgdesc="Tools for Samsung VDFS4 filesystem (unpack/mkfs/tune), modern toolchain port"
+arch=('x86_64')
+url="https://github.com/Twilight0/vdfs-tools"
+license=('GPL-2.0-or-later')
+depends=('glibc' 'gcc-libs' 'openssl' 'lzo' 'zlib')
+makedepends=('git' 'gcc' 'make')
+_commit=f6163c94d355bb98131abaf02d68195bbf7f8de5
+source=("git+https://github.com/Twilight0/vdfs-tools.git#commit=$_commit")
+sha256sums=('SKIP')
+
+build() {
+  cd "$srcdir/vdfs-tools"
+  export CFLAGS="${CFLAGS} -std=gnu99 -fcommon -I/usr/include/lzo"
+  make -j"$(nproc)" unpack mkfs tune
+}
+
+package() {
+  cd "$srcdir/vdfs-tools"
+  install -Dm755 unpack.vdfs "$pkgdir/usr/bin/unpack.vdfs"
+  install -Dm755 mkfs.vdfs "$pkgdir/usr/bin/mkfs.vdfs"
+  install -Dm755 tune.vdfs "$pkgdir/usr/bin/tune.vdfs"
+}
