@@ -23,8 +23,8 @@ headers); the tools are GPL-2.0-or-later (see *License*).
 | Unpack a VDFS4 image to a directory tree | `unpack.vdfs` | ✅ Builds and fully tested (see *Testing*) |
 | Create a VDFS4 image | `mkfs.vdfs` | ✅ Builds, smoke-tested |
 | Compress/decompress/inspect single files | `tune.vdfs` | ✅ Builds, smoke-tested |
-| Filesystem check | `fsck.vdfs` | ❌ Not built — see *Known limitations* |
-| Image info | `info.vdfs` | ❌ Not built — no `info/` sources in the pinned upstream tree |
+| Filesystem check | `fsck.vdfs` | ✅ Builds and tested (default check mode) |
+| Image info | `info.vdfs` | ✅ New standalone implementation, tested |
 
 ## Requirements
 
@@ -44,7 +44,7 @@ OpenSSL 1.0.1g in particular does not compile with current GCC.
 
 ```sh
 export CFLAGS="-O2 -std=gnu99 -fcommon -I/usr/include/lzo"
-make unpack mkfs tune
+make unpack mkfs tune fsck info
 ```
 
 The extra flags are needed for this codebase:
@@ -57,7 +57,8 @@ The extra flags are needed for this codebase:
   unprefixed. (Newer snapshots of `lib/` include `<lzo/...>`; this tree's
   include layout is what it is, hence the `-I`.)
 
-Produces `unpack.vdfs`, `mkfs.vdfs`, `tune.vdfs` in the repository root.
+Produces `unpack.vdfs`, `mkfs.vdfs`, `tune.vdfs`, `fsck.vdfs` and
+`info.vdfs` in the repository root.
 `make clean` removes objects and binaries.
 
 ### Arch packaging
@@ -69,8 +70,9 @@ cd packaging/arch
 makepkg -si        # or: makepkg && sudo pacman -U vdfs-tools-*.pkg.tar.zst
 ```
 
-It installs the three binaries to `/usr/bin/unpack.vdfs`,
-`/usr/bin/mkfs.vdfs`, `/usr/bin/tune.vdfs`.
+It installs the five binaries to `/usr/bin/unpack.vdfs`,
+`/usr/bin/mkfs.vdfs`, `/usr/bin/tune.vdfs`, `/usr/bin/fsck.vdfs`,
+`/usr/bin/info.vdfs`.
 
 ## Usage
 
@@ -133,6 +135,42 @@ Usage: tune.vdfs4 <command>[v [verbose_lvl]] [file] < -o [output file] >
 --sha256 / --sha1    hash algorithm when signing (default MD5)
 # plain file name argument prints file information
 ```
+
+### `info.vdfs` — print volume superblock information
+
+New standalone tool in this fork (`info/info.c`, no lib objects
+needed — the Makefile `info` target links only `info/*.o`).
+Upstream ships the target but no `info/` sources in the opensource
+drops, so this is a fresh implementation: it reads the superblock
+and extended superblock directly and prints layout/mkfs version,
+block and super-page sizes, counters, extents, checksums, and
+*verifies* the superblock CRC32 (raw kernel-style CRC identical to
+`lib/crc32.c`). Exit status is non-zero on signature/checksum
+mismatch.
+
+```sh
+./info.vdfs decrypted/platform.img
+#  layout version              : 2007
+#  mkfs version                : 1.31-181206
+#  superblock checksum         : 0x1c990974 (computed) vs 0x1c990974 (stored): OK
+```
+
+### `fsck.vdfs` — check a VDFS4 volume
+
+```
+Usage: fsck.vdfs4 [options] device_name or image_name
+-v                      verbose mode
+-p                      show debug area messages
+-d node_id              dump bnodes from cattree
+-e node_id              dump bnodes from exttree
+-n file=... / blck=...  print file block numbers / find block owner
+-C                      update crc for bitmaps, bnodes and extended superblock
+-i                      inject trash to volume (test mode, with -r restore)
+```
+
+Default invocation is a read-only check (structure + bitmap
+consistency); `-C`/`-i` modify the volume — always run fsck on a
+copy if in doubt.
 
 ## What was changed in this fork
 
@@ -230,6 +268,34 @@ from `vdfs4-tools.0010.tar.gz` while `lib/`+`include/` are the newer
   records are ever produced (record type `0x04` is unassigned), so
   these paths are unreachable — see *Known limitations*.
 
+### fsck completion (`fsck/`, `lib/btree.c`)
+
+`fsck.vdfs` sources were restored upstream from `vdfs4-tools.0010`
+while `lib/`+`include/` are 1.32/1.43, so it did not build and its
+private init diverged from the lib:
+
+- Debug-area on-disk structs (`vdfs4_debug_descriptor`/`_record`,
+  removed from the lib headers in 1.32) restored locally in
+  `fsck.c` from the 0010 headers; `VDFS4_CATALOG_DLINK_RECORD`
+  defined in `fsck_print.c`.
+- `sbi->image_size` (removed) → `image_file_size`, and
+  `super_page_size` is set after init (required by
+  `get_bnode_size()`; unpack's init does not set it).
+- The 0010-era `initialize_sb_info()`/`initialize_meta_tables()`/
+  `initialize_tree()` sequence is replaced by unpack's proven HEAD
+  init (`init_sb_info` + `vdfs4_init_btree_caches` + `fill_tables`
+  + `fill_cat/ext/xattr_tree`, copied from `unpack/unpack.c`):
+  fsck's private snapshot-table parser used pre-1.32 descriptor
+  layout and produced garbage base-table entries on layout-2007
+  volumes (false "corrupted bnode" reports).
+- Lib-filled trees are registered in `fsck_checked_trees[]` for the
+  structure checker, and the exit path no longer frees the embedded
+  tree structs.
+- **`lib/btree.c` legacy `put_bnode()`** freed the bnode struct
+  while it was still referenced by the bnode cache / `head_bnode`
+  (same use-after-free class as `vdfs4_put_bnode`, found via fsck's
+  structure-check phase). It is now a no-op like the other put.
+
 ## Testing
 
 Verified against a real Samsung TV firmware image:
@@ -255,18 +321,24 @@ Verified against a real Samsung TV firmware image:
   placeholders the Rust tool fakes as regular files).
 - `mkfs.vdfs` / `tune.vdfs`: build and print usage/version correctly
   (`1.43-191204`).
+- `fsck.vdfs` on a copy of the same image: exits 0 in ~1.5 s, all
+  three tree structure checks pass (`It's OK` ×3 in verbose mode),
+  image hash unchanged (default mode is read-only). The repair /
+  injection paths (`-C`, `-i`, `-r`) are compiled in but untested.
+- `info.vdfs` on the same image: layout 2007, mkfs `1.31-181206`,
+  block 4096, super page 16384, 40,179 catalog files, superblock
+  CRC32 verifies (computed == stored).
 
 ## Known limitations
 
-- **`fsck.vdfs` is not built.** The fsck sources restored from
-  `vdfs4-tools.0010` use `struct vdfs4_debug_record` /
-  `vdfs4_debug_descriptor` (debug-area types removed from the 1.32+
-  headers) and the old `sbi->image_size` member (now
-  `get_image_size()` / `sbi->image_file_size`). Porting fsck is
-  future work; it is excluded from the Arch package.
-- **`info.vdfs` is not built.** There are no `info/` sources in the
-  pinned upstream tree at all (the Makefile target exists but the
-  directory does not), so there is nothing to compile.
+- **`fsck.vdfs` repair paths untested.** Default read-only check
+  mode is verified on a layout-2007 image; the `-C` (CRC update),
+  `-i` (trash injection) and `-r` (restore) paths compile but have
+  not been exercised — always run fsck on a copy of a volume.
+- **`info.vdfs` is a new minimal implementation.** It reads the two
+  superblocks directly (no lib objects, per the upstream Makefile
+  target) and prints/verifies them; it does not walk the catalog or
+  trees. There was no upstream `info/` source to port.
 - **Dlink records unsupported.** Record type `0x04` was removed from
   the lib in tools 1.32; volumes containing dlink records need an
   older tools snapshot (the 0010 set in this repo's history, which in
@@ -296,7 +368,8 @@ Makefile            top-level build (system libs; see above)
 unpack/             unpack.vdfs sources
 mkfs/               mkfs.vdfs sources
 tune/               tune.vdfs sources
-fsck/               fsck.vdfs sources (not currently built)
+fsck/               fsck.vdfs sources
+info/               info.vdfs sources (new standalone tool)
 lib/, include/      shared VDFS4 library (btree/catalog/xattr/compress)
 key/, vm/, zlib/, lzolib/, openssl/
                     historical bundled deps (openssl-1.0.1g.tar.gz etc.)
