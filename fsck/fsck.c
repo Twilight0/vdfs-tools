@@ -21,6 +21,35 @@
 
 #include "fsck.h"
 
+/* Compatibility shim: the debug-area on-disk structures were removed
+ * from the lib headers between tools 1.15 and 1.32, but this fsck
+ * (restored from vdfs4-tools.0010) still parses the volume debug
+ * area with them. Definitions copied from the 0010 headers. */
+#ifndef DEBUG_FUNCTION_LINE_LENGTH
+#define DEBUG_FUNCTION_LINE_LENGTH	5
+#endif
+#ifndef DEBUG_FUNCTION_NAME_LENGTH
+#define DEBUG_FUNCTION_NAME_LENGTH	31
+#endif
+#ifndef VDFS4_DEBUG_DESCRIPTOR_DEFINED
+#define VDFS4_DEBUG_DESCRIPTOR_DEFINED
+struct vdfs4_debug_record {
+	__le64 uuid;
+	__u8 line[DEBUG_FUNCTION_LINE_LENGTH];
+	__u8 function[DEBUG_FUNCTION_NAME_LENGTH];
+	__le32 fail_number;
+	__le32 error_code;
+	__le32 fail_time;
+	__le32 mount_count;
+	__le32 sync_count;
+};
+struct vdfs4_debug_descriptor {
+	__u8 signature[4];
+	__le32 record_count;
+	__le32 offset_to_next_record;
+};
+#endif
+
 unsigned int vdfs4_debug_mask = 0
 		/*+ VDFS4_DBG_INO*/
 		/*+ VDFS4_DBG_FSM*/
@@ -506,7 +535,7 @@ int add_metadata_to_calculated_inode_bmap(struct vdfs4_fsck_superblock_info
 int determine_end_bit_of_space_bitmap(struct vdfs4_fsck_superblock_info
 		*fsck_info, int *end_bit)
 {
-	*end_bit = fsck_info->sbi.image_size / fsck_info->sbi.block_size;
+	*end_bit = fsck_info->sbi.image_file_size / fsck_info->sbi.block_size;
 	return EXIT_SUCCESS;
 }
 
@@ -747,7 +776,7 @@ int initialize_sb_info(struct vdfs4_sb_info *sbi)
 	}
 	sbi->super_page_size = 1 << sb.log_super_page_size;
 	sbi->block_size = 1 << sb.log_block_size;
-	sbi->image_size = esb.volume_blocks_count << sb.log_block_size;
+	sbi->image_file_size = esb.volume_blocks_count << sb.log_block_size;
 
 	if (sb.read_only) {
 		log_info("Read only image\n");
@@ -756,7 +785,7 @@ int initialize_sb_info(struct vdfs4_sb_info *sbi)
 		SET_FLAG(sbi->service_flags, READ_ONLY_IMAGE);
 	} else
 		log_info("Volume created with size %llu Kb\n",
-				(__u64) sbi->image_size >> 10);
+				(__u64) sbi->image_file_size >> 10);
 	sbi->esb = esb;
 	sbi->sb = sb;
 	return EXIT_SUCCESS;
@@ -1366,6 +1395,268 @@ void compensate_bitmaps(struct vdfs4_fsck_superblock_info *fsck_info)
 				fsck_info->sb_bitmaps[ctr].bitmap;
 }
 
+
+/* Volume/tree initialization copied from unpack/unpack.c (tools 1.43):
+ * the fsck-original initialize_sb_info()/initialize_meta_tables()
+ * below are 0010-era copies whose snapshot-table parsing diverges
+ * from the current lib (extended-table stride/descriptor layout),
+ * producing garbage base-table entries on layout-2007 volumes.
+ * Reuse unpack's proven init sequence instead. */
+#ifndef DEFAULT_ROOT_PATH
+#define DEFAULT_ROOT_PATH "./vdfs4_root"
+#endif
+int init_sb_info(struct vdfs4_sb_info *sbi)
+{
+	int ret = 0;
+	void *first_block = malloc(BLOCK_SIZE_DEFAULT);
+	struct vdfs4_super_block *sb;
+	__le32 checksum;
+#ifdef GIT_BRANCH
+	log_info("git branch: %s", GIT_BRANCH);
+#endif
+#ifdef GIT_HASH
+	log_info("git hash: %s", GIT_HASH);
+#endif
+	if (!first_block)
+		return -ENOMEM;
+
+	log_info("Reading superblocks");
+
+	sbi->block_size = BLOCK_SIZE_DEFAULT;
+	ret = vdfs4_read_blocks(sbi, 0, first_block, 1);
+	if (ret < 0) {
+		log_error("Can't read block with first superblock");
+		free(first_block);
+		return ret;
+	}
+
+	if (sbi->root_path == NULL)
+		sbi->root_path = DEFAULT_ROOT_PATH;
+
+	sb = (struct vdfs4_super_block *)
+		(first_block + 2 * sizeof(struct vdfs4_super_block));
+
+	/* check magic number */
+	if (memcmp(sb->signature, VDFS4_SB_SIGNATURE,
+			strlen(VDFS4_SB_SIGNATURE))) {
+		log_error("Wrong superblock magic");
+		free(first_block);
+		return -EINVAL;
+	}
+
+	if (memcmp(sb->layout_version, VDFS4_LAYOUT_VERSION,
+			strlen(VDFS4_LAYOUT_VERSION))) {
+		VDFS4_ERR("Invalid mkfs layout version: %.4s\n"
+		"mkfs version - %s\n"
+		"unpack uses %.4s version\n",
+		sb->layout_version, sb->mkfs_version,
+		VDFS4_LAYOUT_VERSION);
+		free(first_block);
+		return -EINVAL;
+	}
+	/* check crc32 */
+	checksum = vdfs4_crc32(sb, sizeof(*sb) - sizeof(sb->checksum));
+	if (sb->checksum != checksum) {
+		log_error("Wrong superblock checksum");
+		free(first_block);
+		return -EINVAL;
+	}
+	if (sb->read_only && (IS_FLAG_SET(sbi->service_flags, NO_DECODE))) {
+		log_error("Can't unpack read-only image without decoding."
+				" Don't use --no-decode");
+		ret = -EINVAL;
+		goto exit;
+	}
+	struct vdfs4_extended_super_block *esb =
+		(struct vdfs4_extended_super_block *)
+		(first_block + 3 * sizeof(struct vdfs4_super_block));
+
+	memcpy(&sbi->sb, sb, sizeof(struct vdfs4_super_block));
+	memcpy(&sbi->esb, esb, sizeof(struct vdfs4_extended_super_block));
+	sbi->block_size = 1 << sb->log_block_size;
+	sbi->log_blocks_in_leb = sbi->sb.log_super_page_size
+			- sbi->sb.log_block_size;
+exit:
+	free(first_block);
+	return ret;
+}
+int fill_btree(struct vdfs4_sb_info *sbi, struct vdfs4_btree *btree)
+{
+	int ret = 0;
+	struct vdfs4_raw_btree_head *raw_btree_head;
+	btree->sbi = sbi;
+	btree->node_size_bytes = (1 << sbi->log_blocks_in_leb) *
+		sbi->block_size;
+	btree->head_bnode = __vdfs4_get_bnode(btree, 0, VDFS4_BNODE_MODE_RO);
+
+	if (IS_ERR(btree->head_bnode)) {
+		log_error("Can't get head bnode");
+		return -EINVAL;
+	}
+
+	raw_btree_head = btree->head_bnode->data;
+	if (memcmp(raw_btree_head->magic, VDFS4_BTREE_HEAD_NODE_MAGIC,
+		sizeof(VDFS4_BTREE_HEAD_NODE_MAGIC) - 1)) {
+		log_error("Wrong head bnode magic %s",
+			raw_btree_head->magic);
+		return -EINVAL;
+	}
+
+	return ret;
+}
+int fill_cat_tree(struct vdfs4_sb_info *sbi, struct vdfs4_btree *cat_tree)
+{
+	int ret = 0;
+
+	log_info("Filling catalog tree");
+
+	cat_tree->btree_type = VDFS4_BTREE_CATALOG;
+	cat_tree->max_record_len = VDFS4_CAT_KEY_MAX_LEN +
+		sizeof(struct vdfs4_catalog_file_record);
+
+	ret = fill_btree(sbi, cat_tree);
+
+	cat_tree->comp_fn = vdfs4_cattree_cmpfn;
+	sbi->catalog_tree = cat_tree;
+	return ret;
+}
+int fill_ext_tree(struct vdfs4_sb_info *sbi, struct vdfs4_btree *ext_tree)
+{
+	int ret = 0;
+
+	log_info("Filling extents tree");
+
+	ext_tree->btree_type = VDFS4_BTREE_EXTENTS;
+	ext_tree->max_record_len = sizeof(struct vdfs4_exttree_key) +
+		sizeof(struct vdfs4_exttree_record);
+
+	ret = fill_btree(sbi, ext_tree);
+
+	ext_tree->comp_fn = vdfs4_exttree_cmpfn;
+	sbi->extents_tree = ext_tree;
+	return ret;
+}
+int fill_xattr_tree(struct vdfs4_sb_info *sbi, struct vdfs4_btree *xattr_tree)
+{
+	int ret = 0;
+
+	log_info("Filling extended attributes tree");
+
+	xattr_tree->btree_type = VDFS4_BTREE_XATTRS;
+	xattr_tree->max_record_len = VDFS4_XATTR_KEY_MAX_LEN +
+		VDFS4_XATTR_VAL_MAX_LEN;
+
+	ret = fill_btree(sbi, xattr_tree);
+
+	xattr_tree->comp_fn = vdfs4_xattrtree_cmpfn;
+	sbi->xattr_tree = xattr_tree;
+	return ret;
+}
+int fill_tables(struct vdfs4_sb_info *sbi)
+{
+	struct vdfs4_extended_table *ext_t;
+	struct vdfs4_base_table *base_t, *base_t_second;
+	struct vdfs4_extended_record *record;
+	u64 last_table_index;
+	struct vdfs4_base_table_record *table;
+	int ret = 0;
+	u32 ext_count, rec_num;
+	u32 records_count = 0;
+	u64 base_ver = 0, ext_ver = 0, base_sec_ver, offset = 0;
+	char *buf = malloc(le32_to_cpu(sbi->esb.tables.length) *
+			sbi->block_size);
+	int saved_crc, real_crc;
+	if (!buf)
+		return -ENOMEM;
+
+	ret = vdfs4_read_blocks(sbi, le64_to_cpu(
+			sbi->esb.tables.begin), buf + offset *
+			sbi->block_size, le64_to_cpu(sbi->esb.tables.length));
+	if (ret) {
+		free(buf);
+		return ret;
+	}
+
+	sbi->snapshot.snapshot_subsystem.buffer = buf;
+	sbi->snapshot.snapshot_subsystem.buffer_size = sbi->esb.
+			tables.length * sbi->block_size;
+	base_t = (struct vdfs4_base_table *)
+			sbi->snapshot.snapshot_subsystem.buffer;
+	if (memcmp(base_t->descriptor.signature, VDFS4_SNAPSHOT_BASE_TABLE, 4)) {
+		log_error("Can't find base table");
+		free(buf);
+		return ret;
+	}
+	saved_crc = *(int *)((void *)base_t +
+			base_t->descriptor.checksum_offset);
+	real_crc = vdfs4_crc32(base_t, base_t->descriptor.checksum_offset);
+	if (saved_crc != real_crc) {
+		log_error("Table crc mismatch");
+		free(buf);
+		return ret;
+	}
+
+	base_ver = ((u64)le32_to_cpu(base_t->descriptor.mount_count) << 32) |
+			le32_to_cpu(base_t->descriptor.sync_count);
+	base_t_second = (struct vdfs4_base_table *)
+				(sbi->snapshot.snapshot_subsystem.buffer +
+				(sbi->snapshot.snapshot_subsystem.buffer_size
+						>> 1));
+	if (!memcmp(base_t_second->descriptor.signature,
+			VDFS4_SNAPSHOT_BASE_TABLE, 4)) {
+		base_sec_ver = ((u64)le32_to_cpu(base_t_second->descriptor.
+				mount_count) << 32) | le32_to_cpu(
+				base_t_second->descriptor.sync_count);
+		if (base_sec_ver > base_ver) {
+			base_t = base_t_second;
+			base_ver = base_sec_ver;
+		}
+	}
+	sbi->snapshot.base_table = base_t;
+	ext_t = (struct vdfs4_extended_table *)(
+			(char *)base_t + (char)DIV_ROUND_UP(le32_to_cpu(
+			base_t->descriptor.checksum_offset + CRC32_SIZE),
+			512) * 512);
+	for (ext_count = 0; ext_count < VDFS4_SNAPSHOT_EXT_TABLES; ext_count++) {
+		if (memcmp(ext_t->descriptor.signature,
+				VDFS4_SNAPSHOT_EXTENDED_TABLE, 4))
+			break;
+		ext_ver = ((u64)le32_to_cpu(ext_t->descriptor.mount_count)
+				<< 32) | le32_to_cpu(
+						ext_t->descriptor.sync_count);
+		if (ext_ver > base_ver) {
+			records_count = le32_to_cpu(ext_t->records_count);
+			for (rec_num = 0; rec_num < records_count; rec_num++) {
+				record = (struct vdfs4_extended_record *)
+				((void *)ext_t +
+				sizeof(struct vdfs4_extended_table) +
+				sizeof(struct vdfs4_extended_record) * rec_num);
+				table = (struct vdfs4_base_table_record *)
+						(VDFS4_GET_TABLE(base_t,
+						record->object_id));
+				last_table_index = VDFS4_GET_LAST_IBLOCK(base_t,
+						record->object_id);
+
+				assert(le64_to_cpu(record->table_index) <=
+				last_table_index);
+				table[le64_to_cpu(record->table_index)].
+				meta_iblock = record->meta_iblock;
+			}
+			base_t->descriptor.mount_count = le32_to_cpu(
+					ext_t->descriptor.mount_count);
+			base_t->descriptor.sync_count = le32_to_cpu(
+					ext_t->descriptor.sync_count);
+			base_ver = ext_ver;
+		} else
+			break;
+		ext_t = (struct vdfs4_extended_table *)(
+				(char *)ext_t + (char)DIV_ROUND_UP(le32_to_cpu(
+				ext_t->descriptor.checksum_offset + CRC32_SIZE),
+				512) * 512);
+	}
+
+	return ret;
+}
 int main(int argc, char *argv[])
 {
 	int ret = 0, fsck_ret = 0, ctr = 0;
@@ -1392,13 +1683,23 @@ int main(int argc, char *argv[])
 		log_error("Checking volume failed\n");
 		goto err_check_vol;
 	};
-	ret = initialize_sb_info(&vdfs4_fsck_info.sbi);
+	ret = init_sb_info(&vdfs4_fsck_info.sbi);
 	if (ret) {
 		log_error("Sb_info initialization failed\n");
 		goto err_init_sb;
 	};
+	vdfs4_fsck_info.sbi.image_file_size =
+		le64_to_cpu(vdfs4_fsck_info.sbi.esb.volume_blocks_count) <<
+		vdfs4_fsck_info.sbi.sb.log_block_size;
+	vdfs4_fsck_info.sbi.super_page_size =
+		1 << vdfs4_fsck_info.sbi.sb.log_super_page_size;
 
-	ret = initialize_meta_tables(&vdfs4_fsck_info);
+	ret = vdfs4_init_btree_caches();
+	if (ret) {
+		log_error("error btree caches init - ENOMEM");
+		goto err_init_tb;
+	}
+	ret = fill_tables(&vdfs4_fsck_info.sbi);
 	if (ret) {
 		log_error("Table initialization failed\n");
 		goto err_init_tb;
@@ -1454,25 +1755,31 @@ int main(int argc, char *argv[])
 
 		goto err_debug_area;
 	}
-	vdfs4_init_btree_caches();
-	ret = initialize_tree(&vdfs4_fsck_info, &vdfs4_fsck_info.sbi.catalog_tree,
-			vdfs4_cattree_cmpfn, VDFS4_BTREE_CATALOG);
+	ret = fill_cat_tree(&vdfs4_fsck_info.sbi,
+			&vdfs4_fsck_info.sbi.cattree.vdfs4_btree);
 	if (ret) {
 		log_error("Failed to initialize cattree\n");
 		goto err_cat_init;
 	};
-	ret = initialize_tree(&vdfs4_fsck_info, &vdfs4_fsck_info.sbi.extents_tree,
-			vdfs4_exttree_cmpfn, VDFS4_BTREE_EXTENTS);
+	ret = fill_ext_tree(&vdfs4_fsck_info.sbi,
+			&vdfs4_fsck_info.sbi.exttree.vdfs4_btree);
 	if (ret) {
 		log_error("Failed to initialize exttree\n");
 		goto err_ext_init;
 	};
-	ret = initialize_tree(&vdfs4_fsck_info, &vdfs4_fsck_info.sbi.xattr_tree,
-			vdfs4_xattrtree_cmpfn, VDFS4_BTREE_XATTRS);
+	ret = fill_xattr_tree(&vdfs4_fsck_info.sbi,
+			&vdfs4_fsck_info.sbi.xattrtree.vdfs4_btree);
 	if (ret) {
 		log_error("Failed to initialize xattrtree\n");
 		goto err_xattr_init;
 	};
+
+	/* Register the lib-filled trees for fsck's structure checks
+	 * (the old initialize_tree() populated this array in
+	 * catalog/extents/xattr order). */
+	fsck_checked_trees[0] = vdfs4_fsck_info.sbi.catalog_tree;
+	fsck_checked_trees[1] = vdfs4_fsck_info.sbi.extents_tree;
+	fsck_checked_trees[2] = vdfs4_fsck_info.sbi.xattr_tree;
 
 
 	/* Print bnode from cattree if appropriate flag specified*/
@@ -1624,14 +1931,14 @@ bnode_dump_cattree_exit:
 	free(vdfs4_fsck_info.sb_bitmaps[SPACE_BM_INDEX].bitmap);
 	free(vdfs4_fsck_info.sb_bitmaps[INODE_BM_INDEX].bitmap);
 err_get_sb_bmaps:
+	/* Trees are the embedded sbi.cattree/exttree/xattrtree structs
+	 * filled by fill_*_tree() -- not heap allocations; do not free.
+	 * Their bnodes are owned by the bnode cache lists. */
 	vdfs4_put_bnode(vdfs4_fsck_info.sbi.xattr_tree->head_bnode);
-	free(vdfs4_fsck_info.sbi.xattr_tree);
 err_xattr_init:
 	vdfs4_put_bnode(vdfs4_fsck_info.sbi.extents_tree->head_bnode);
-	free(vdfs4_fsck_info.sbi.extents_tree);
 err_ext_init:
 	vdfs4_put_bnode(vdfs4_fsck_info.sbi.catalog_tree->head_bnode);
-	free(vdfs4_fsck_info.sbi.catalog_tree);
 err_cat_init:
 err_debug_area:
 exit_print:

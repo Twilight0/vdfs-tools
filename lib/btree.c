@@ -2671,7 +2671,12 @@ void init_head_bnode(struct vdfs4_bnode *head_bnode)
 
 void put_bnode(struct vdfs4_bnode *bnode)
 {
-	free(bnode);
+	/* Bnodes are owned by the bnode cache (bnode_list for
+	 * volume reads, bnode_array for FROM_MEM) and freed centrally
+	 * at teardown (vdfs4_release_bnode_list()). Freeing the struct
+	 * here leaves dangling cache/head pointers that later alias
+	 * freshly allocated bnodes. Nothing to do. */
+	(void)bnode;
 }
 
 /* will be implemented for image creation */

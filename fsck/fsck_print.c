@@ -21,6 +21,12 @@
 
 #include "fsck.h"
 
+/* Catalog record type 0x04 (dlink) was removed from the lib headers
+ * in tools 1.32; keep the name for the type printer below. */
+#ifndef VDFS4_CATALOG_DLINK_RECORD
+#define VDFS4_CATALOG_DLINK_RECORD	0x04
+#endif
+
 const char *print_metadata_name_by_inode(int inode_num)
 {
 	switch (inode_num) {
